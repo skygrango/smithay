@@ -22,6 +22,8 @@ use crate::{
 
 #[cfg(feature = "backend_drm")]
 use std::os::unix::io::{AsFd, BorrowedFd, OwnedFd};
+#[cfg(feature = "backend_drm")]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     any::Any,
     collections::{HashMap, hash_map::Entry},
@@ -76,8 +78,22 @@ impl Drop for WlBufferGuard {
 #[derive(Debug)]
 struct ExplicitSync {
     acquire_point: DrmSyncPoint,
+    acquire_signaled: AtomicBool,
     release_point: DrmSyncPoint,
     release_fence: Mutex<Option<OwnedFd>>,
+}
+
+#[cfg(feature = "backend_drm")]
+impl ExplicitSync {
+    fn new(acquire_point: DrmSyncPoint, release_point: DrmSyncPoint) -> Self {
+        let acquire_signaled = AtomicBool::new(acquire_point.is_signaled());
+        Self {
+            acquire_point,
+            acquire_signaled,
+            release_point,
+            release_fence: Mutex::new(None),
+        }
+    }
 }
 
 #[cfg(feature = "backend_drm")]
@@ -131,11 +147,7 @@ impl Buffer {
     pub fn with_explicit(buffer: WlBuffer, acquire_point: DrmSyncPoint, release_point: DrmSyncPoint) -> Self {
         Self {
             buffer: Arc::new(WlBufferGuard(buffer)),
-            sync: Some(Arc::new(ExplicitSync {
-                acquire_point,
-                release_point,
-                release_fence: Mutex::new(None),
-            })),
+            sync: Some(Arc::new(ExplicitSync::new(acquire_point, release_point))),
         }
     }
 
@@ -143,6 +155,24 @@ impl Buffer {
     #[allow(dead_code)]
     pub(crate) fn acquire_point(&self) -> Option<&DrmSyncPoint> {
         self.sync.as_ref().map(|sync| &sync.acquire_point)
+    }
+
+    /// Returns the explicit acquire point if it has not yet been observed as signaled.
+    ///
+    /// Once signaled (e.g. already waited on by `DrmSyncPointBlocker`), subsequent calls
+    /// return `None` via a cached atomic load with zero ioctls.
+    #[cfg(feature = "backend_drm")]
+    #[allow(dead_code)]
+    pub(crate) fn pending_acquire_point(&self) -> Option<&DrmSyncPoint> {
+        let sync = self.sync.as_ref()?;
+        if sync.acquire_signaled.load(Ordering::Acquire) {
+            return None;
+        }
+        if sync.acquire_point.is_signaled() {
+            sync.acquire_signaled.store(true, Ordering::Release);
+            return None;
+        }
+        Some(&sync.acquire_point)
     }
 
     /// Returns the explicit synchronization release point associated with this buffer, if any.
@@ -181,10 +211,7 @@ impl Buffer {
         let Some(sync) = &self.sync else {
             return;
         };
-        let mut fence = sync
-            .release_fence
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
+        let mut fence = sync.release_fence.lock().unwrap_or_else(|err| err.into_inner());
         let res = match fence.as_ref() {
             Some(existing) => merge_sync_files(existing.as_fd(), fd),
             None => fd.try_clone_to_owned(),
@@ -287,11 +314,9 @@ impl RendererSurfaceState {
 
                 #[cfg(feature = "backend_drm")]
                 let sync = match sync_points {
-                    (Some(acquire_point), Some(release_point)) => Some(Arc::new(ExplicitSync {
-                        acquire_point,
-                        release_point,
-                        release_fence: Mutex::new(None),
-                    })),
+                    (Some(acquire_point), Some(release_point)) => {
+                        Some(Arc::new(ExplicitSync::new(acquire_point, release_point)))
+                    }
                     (None, Some(release_point)) => {
                         if let Err(err) = release_point.signal() {
                             error!("Failed to signal syncobj release point: {}", err);
@@ -646,45 +671,56 @@ where
     R: Renderer + ImportAll,
     R::TextureId: 'static,
 {
-    if let Some(data) = states.data_map.get::<RendererSurfaceStateUserData>() {
+    if let Some(data_mutex) = states.data_map.get::<RendererSurfaceStateUserData>() {
         let context_id = renderer.context_id().erased();
-        let mut data_ref = data.lock().unwrap();
-        let data = &mut *data_ref;
+        let (buffer, buffer_damage) = {
+            let data = data_mutex.lock().unwrap();
+            if data.textures.contains_key(&context_id) {
+                return Ok(());
+            }
+            let Some(buffer) = data.buffer.clone() else {
+                return Ok(());
+            };
+            // There is no point in importing a single pixel buffer
+            if matches!(
+                crate::backend::renderer::buffer_type(&buffer),
+                Some(crate::backend::renderer::BufferType::SinglePixel)
+            ) {
+                return Ok(());
+            }
+            let last_commit = data.renderer_seen.get(&context_id);
+            let buffer_damage = data.damage_since(last_commit.copied());
+            (buffer, buffer_damage)
+        };
 
-        let last_commit = data.renderer_seen.get(&context_id);
-        let buffer_damage = data.damage_since(last_commit.copied());
-        if let Entry::Vacant(e) = data.textures.entry(context_id.clone()) {
-            if let Some(buffer) = data.buffer.as_ref() {
-                // There is no point in importing a single pixel buffer
-                if matches!(
-                    crate::backend::renderer::buffer_type(buffer),
-                    Some(crate::backend::renderer::BufferType::SinglePixel)
-                ) {
-                    return Ok(());
+        match renderer.import_buffer(&buffer, Some(states), &buffer_damage) {
+            Some(Ok(m)) => {
+                #[cfg(all(feature = "renderer_multi", feature = "backend_drm"))]
+                if buffer.has_explicit_release()
+                    && let Some(multi_tex) =
+                        (&m as &dyn Any).downcast_ref::<crate::backend::renderer::multigpu::MultiTexture>()
+                    && let Some(sync) = multi_tex.import_sync(&context_id)
+                {
+                    buffer.add_release_sync(&sync);
                 }
-
-                match renderer.import_buffer(buffer, Some(states), &buffer_damage) {
-                    Some(Ok(m)) => {
-                        #[cfg(all(feature = "renderer_multi", feature = "backend_drm"))]
-                        if buffer.has_explicit_release()
-                            && let Some(multi_tex) = (&m as &dyn Any)
-                                .downcast_ref::<crate::backend::renderer::multigpu::MultiTexture>(
-                            )
-                            && let Some(sync) = multi_tex.import_sync(&context_id)
-                        {
-                            buffer.add_release_sync(&sync);
-                        }
-                        e.insert(Box::new(m));
-                        data.renderer_seen.insert(context_id, data.current_commit());
-                    }
-                    Some(Err(err)) => {
-                        warn!("Error loading buffer: {}", err);
-                        return Err(err);
-                    }
-                    None => {
-                        error!("Unknown buffer format for: {:?}", buffer);
-                    }
+                let mut data = data_mutex.lock().unwrap();
+                if data
+                    .buffer
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(&current.buffer, &buffer.buffer))
+                    && let Entry::Vacant(e) = data.textures.entry(context_id.clone())
+                {
+                    e.insert(Box::new(m));
+                    let commit = data.current_commit();
+                    data.renderer_seen.insert(context_id, commit);
                 }
+            }
+            Some(Err(err)) => {
+                warn!("Error loading buffer: {}", err);
+                return Err(err);
+            }
+            None => {
+                error!("Unknown buffer format for: {:?}", buffer);
             }
         }
     }

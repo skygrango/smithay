@@ -461,8 +461,17 @@ where
         match self.texture {
             WaylandSurfaceTexture::Texture(ref texture) => {
                 #[cfg(feature = "backend_drm")]
-                if !damage.is_empty() && self.buffer.has_explicit_release() {
-                    frame.track_buffer(&self.buffer);
+                if !damage.is_empty() {
+                    if let Some(acquire_point) = self.buffer.pending_acquire_point() {
+                        if let Err(err) = frame.wait(&crate::backend::renderer::sync::SyncPoint::from(
+                            acquire_point.clone(),
+                        )) {
+                            tracing::warn!(?err, "Failed to wait on explicit acquire sync point");
+                        }
+                    }
+                    if self.buffer.has_explicit_release() {
+                        frame.track_buffer(&self.buffer);
+                    }
                 }
                 frame.render_texture_from_to(
                     texture,

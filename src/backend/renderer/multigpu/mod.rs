@@ -516,6 +516,9 @@ impl<A: GraphicsApi> GpuManager<A> {
                     if data.textures.is_empty() {
                         // Import a new buffer if available
                         if let Some(buffer) = data.buffer.as_ref() {
+                            if buffer.pending_acquire_point().is_some() {
+                                return TraversalAction::DoChildren(());
+                            }
                             // We do an optimistic optimization here, so contrary to many much more defensive damage-tracking algorithms,
                             // we only import the most recent set of damage here.
                             // If we need more on rendering - which we cannot know at this point - we will call import_missing later
@@ -2283,6 +2286,7 @@ where
         let dmabuf = get_dmabuf(buffer).expect("import_dma_buffer without checking buffer type?");
         let texture = MultiTexture::from_surface(surface, dmabuf.size(), dmabuf.format());
         let texture_ref = texture.0.clone();
+        let acquire_sync = surface_acquire_sync(surface);
         let res = import_dmabuf_internal(
             self.render,
             self.target.as_mut().map(|target| &mut *target.device),
@@ -2290,6 +2294,7 @@ where
             dmabuf,
             texture,
             Some(damage),
+            acquire_sync.as_ref(),
         );
         if res.is_ok() {
             if let Some(surface) = surface {
@@ -2338,6 +2343,7 @@ where
             dmabuf,
             texture,
             damage,
+            None,
         )
     }
 }
@@ -2917,6 +2923,16 @@ where
     }
 }
 
+#[cfg(feature = "wayland_frontend")]
+fn surface_acquire_sync(surface: Option<&SurfaceData>) -> Option<SyncPoint> {
+    let data = surface?
+        .data_map
+        .get::<crate::backend::renderer::utils::RendererSurfaceStateUserData>()?;
+    let guard = data.try_lock().ok()?;
+    let acq = guard.buffer.as_ref()?.pending_acquire_point()?;
+    Some(SyncPoint::from(acq.clone()))
+}
+
 fn import_dmabuf_internal<R, T>(
     render: &mut R::Device,
     mut target: Option<&mut T::Device>,
@@ -2924,6 +2940,7 @@ fn import_dmabuf_internal<R, T>(
     dmabuf: &Dmabuf,
     mut texture: MultiTexture,
     damage: Option<&[Rectangle<i32, BufferCoords>]>,
+    acquire_sync: Option<&SyncPoint>,
 ) -> Result<MultiTexture, Error<R, T>>
 where
     R: GraphicsApi + 'static,
@@ -2962,6 +2979,13 @@ where
                 _ => unreachable!(),
             };
 
+            if let Some(sync) = acquire_sync {
+                if let Err(err) = target.renderer_mut().wait(sync) {
+                    debug!(?err, "Unable to wait for explicit acquire sync_point, blocking..");
+                    let _ = sync.wait();
+                }
+            }
+
             texture_copy::<T, R>(target, render, src_texture, &mut target_texture, damage)
                 .map_err(Error::transpose)
         } else if let Some(other) = other_renderers.iter_mut().find(|other| src_node == *other.node()) {
@@ -2972,6 +2996,13 @@ where
                     .unwrap(),
                 _ => unreachable!(),
             };
+
+            if let Some(sync) = acquire_sync {
+                if let Err(err) = other.renderer_mut().wait(sync) {
+                    debug!(?err, "Unable to wait for explicit acquire sync_point, blocking..");
+                    let _ = sync.wait();
+                }
+            }
 
             texture_copy::<R, R>(other, render, src_texture, &mut target_texture, damage)
                 .map_err(Error::generalize::<T>)
@@ -3774,6 +3805,7 @@ where
         let dmabuf = get_dmabuf(buffer).expect("import_dma_buffer without checking buffer type?");
         let texture = MultiTexture::from_surface(surface, dmabuf.size(), dmabuf.format());
         let texture_ref = texture.0.clone();
+        let acquire_sync = surface_acquire_sync(surface);
         let res = import_dmabuf_internal::<R, T>(
             unsafe { *self.render },
             self.target.as_mut().map(|x| &mut ***x),
@@ -3781,6 +3813,7 @@ where
             dmabuf,
             texture,
             Some(damage),
+            acquire_sync.as_ref(),
         );
         if res.is_ok() {
             if let Some(surface) = surface {
@@ -3822,6 +3855,7 @@ where
             dmabuf,
             texture,
             damage,
+            None,
         )
     }
 

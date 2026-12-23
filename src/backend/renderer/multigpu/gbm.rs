@@ -319,6 +319,7 @@ where
         {
             let texture = MultiTexture::from_surface(surface, dmabuf.size(), dmabuf.format());
             let texture_ref = texture.0.clone();
+            let acquire_sync = super::surface_acquire_sync(surface);
             let res = import_dmabuf_internal(
                 self.render,
                 self.target.as_mut().map(|target| &mut *target.device),
@@ -326,6 +327,7 @@ where
                 &dmabuf,
                 texture,
                 Some(damage),
+                acquire_sync.as_ref(),
             );
             if res.is_ok() {
                 if let Some(surface) = surface {

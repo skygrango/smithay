@@ -229,9 +229,10 @@ impl<B: Buffer> ScanoutBuffer<B> {
         signaled_fence: Option<&Arc<OwnedFd>>,
     ) -> Option<(SyncPoint, Option<Arc<OwnedFd>>)> {
         if let Self::Wayland(buffer) = self {
-            // Assume `DrmSyncobjBlocker` is used, so acquire point has already
-            // been signaled. Instead of converting with `SyncPoint::from`.
-            if buffer.acquire_point().is_some() {
+            if let Some(acquire_point) = buffer.pending_acquire_point() {
+                return Some((SyncPoint::from(acquire_point.clone()), None));
+            }
+            if buffer.has_explicit_release() {
                 return Some((SyncPoint::signaled(), signaled_fence.cloned()));
             }
         }
@@ -687,7 +688,10 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
         let backup = current_config.clone();
         *current_config = state;
 
-        let res = surface.test_state(self.build_planes(surface, supports_fencing, true), allow_modeset);
+        let res = surface.test_state(
+            self.build_planes(surface, supports_fencing, true, false, None),
+            allow_modeset,
+        );
 
         if res.is_err() {
             // test failed, restore previous state
@@ -727,7 +731,7 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
         }
 
         let res = surface.test_state(
-            self.build_planes(surface, supports_fencing, allow_partial_update),
+            self.build_planes(surface, supports_fencing, allow_partial_update, false, None),
             allow_modeset,
         );
 
@@ -747,10 +751,17 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
         supports_fencing: bool,
         allow_partial_update: bool,
         event: bool,
+        signaled_fence: Option<&Arc<OwnedFd>>,
     ) -> Result<(), crate::backend::drm::error::Error> {
         debug_assert!(!self.planes.iter().any(|(_, state)| state.needs_test));
         surface.commit(
-            self.build_planes(surface, supports_fencing, allow_partial_update),
+            self.build_planes(
+                surface,
+                supports_fencing,
+                allow_partial_update,
+                true,
+                signaled_fence,
+            ),
             event,
         )
     }
@@ -762,10 +773,17 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
         supports_fencing: bool,
         allow_partial_update: bool,
         event: bool,
+        signaled_fence: Option<&Arc<OwnedFd>>,
     ) -> Result<(), crate::backend::drm::error::Error> {
         debug_assert!(!self.planes.iter().any(|(_, state)| state.needs_test));
         surface.page_flip(
-            self.build_planes(surface, supports_fencing, allow_partial_update),
+            self.build_planes(
+                surface,
+                supports_fencing,
+                allow_partial_update,
+                true,
+                signaled_fence,
+            ),
             event,
         )
     }
@@ -776,15 +794,25 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
         surface: &'a DrmSurface,
         supports_fencing: bool,
         allow_partial_update: bool,
+        wait_if_no_fence: bool,
+        signaled_fence: Option<&Arc<OwnedFd>>,
     ) -> impl IntoIterator<Item = super::PlaneState<'a>> {
         for (_, state) in self.planes.iter_mut().filter(|(_, state)| !state.skip) {
             if let Some(config) = state.config.as_mut() {
-                // Try to extract a native fence out of the supplied sync point if any
-                // If the sync point has no native fence or the surface does not support
-                // fencing force a wait
+                // Try to extract a native fence out of the supplied sync point if any.
+                // If the sync point cannot be exported or the surface does not support
+                // fencing, wait before submitting the actual commit/flip (never on test).
                 if let Some((sync, fence)) = config.sync.as_mut() {
                     if supports_fencing && fence.is_none() {
                         *fence = sync.export().map(Arc::new);
+                    }
+                    if wait_if_no_fence && fence.is_none() && !sync.is_reached() {
+                        if let Err(err) = sync.wait() {
+                            tracing::warn!(?err, "Failed to wait on plane sync point");
+                        }
+                        if supports_fencing && matches!(config.buffer.buffer, ScanoutBuffer::Wayland(_)) {
+                            *fence = signaled_fence.cloned();
+                        }
                     }
                 }
             }
@@ -1223,7 +1251,9 @@ where
             && plane_has_property(&*surface, surface.plane(), "IN_FENCE_FD")?
             && !(is_nvidia && nvidia_drm_version().unwrap_or((0, 0, 0)) < (560, 35, 3));
 
-        let signaled_fence = supports_fencing.then(|| Self::create_signaled_fence(&surface)).flatten();
+        let signaled_fence = supports_fencing
+            .then(|| Self::create_signaled_fence(&surface))
+            .flatten();
 
         for format in color_formats {
             debug!("Testing color format: {}", format);
@@ -1390,7 +1420,9 @@ where
             && plane_has_property(&*surface, surface.plane(), "IN_FENCE_FD")?
             && !(is_nvidia && nvidia_drm_version().unwrap_or((0, 0, 0)) < (560, 35, 3));
 
-        let signaled_fence = supports_fencing.then(|| Self::create_signaled_fence(&surface)).flatten();
+        let signaled_fence = supports_fencing
+            .then(|| Self::create_signaled_fence(&surface))
+            .flatten();
 
         let (swapchain, is_opaque) = Self::test_format(
             &surface,
@@ -2513,9 +2545,13 @@ where
             }
         }
 
-        let flip = prepared_frame
-            .frame
-            .commit(&self.surface, self.supports_fencing, false, false);
+        let flip = prepared_frame.frame.commit(
+            &self.surface,
+            self.supports_fencing,
+            false,
+            false,
+            self.signaled_fence.as_ref(),
+        );
 
         let res = self.handle_flip(&prepared_frame, flip);
 
@@ -2552,13 +2588,21 @@ where
 
         let allow_partial_update = prepared_frame.kind == PreparedFrameKind::Partial;
         let flip = if self.surface.commit_pending() {
-            prepared_frame
-                .frame
-                .commit(&self.surface, self.supports_fencing, allow_partial_update, true)
+            prepared_frame.frame.commit(
+                &self.surface,
+                self.supports_fencing,
+                allow_partial_update,
+                true,
+                self.signaled_fence.as_ref(),
+            )
         } else {
-            prepared_frame
-                .frame
-                .page_flip(&self.surface, self.supports_fencing, allow_partial_update, true)
+            prepared_frame.frame.page_flip(
+                &self.surface,
+                self.supports_fencing,
+                allow_partial_update,
+                true,
+                self.signaled_fence.as_ref(),
+            )
         };
 
         let res = self.handle_flip(&prepared_frame, flip);

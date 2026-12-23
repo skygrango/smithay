@@ -260,6 +260,14 @@ impl DrmSyncPoint {
         res
     }
 
+    /// Query whether this sync point has already been signaled.
+    pub fn is_signaled(&self) -> bool {
+        self.timeline
+            .query_signalled_point()
+            .ok()
+            .is_some_and(|point| point >= self.point)
+    }
+
     /// Create an [`calloop::EventSource`] and [`Blocker`] for this sync point.
     ///
     /// This will fail if `drmSyncobjEventfd` isn't supported by the device. See
@@ -280,10 +288,7 @@ impl DrmSyncPoint {
 
 impl Fence for DrmSyncPoint {
     fn is_signaled(&self) -> bool {
-        self.timeline
-            .query_signalled_point()
-            .ok()
-            .is_some_and(|point| point >= self.point)
+        DrmSyncPoint::is_signaled(self)
     }
 
     fn wait(&self) -> Result<(), Interrupted> {
