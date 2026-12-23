@@ -437,6 +437,8 @@ pub struct GlesFrame<'frame, 'buffer> {
     transform: Transform,
     size: Size<i32, Physical>,
     tex_program_override: Option<(GlesTexProgram, Vec<Uniform<'static>>)>,
+    #[cfg(all(feature = "wayland_frontend", feature = "backend_drm"))]
+    tracked_buffers: Vec<crate::backend::renderer::utils::Buffer>,
     finished: AtomicBool,
 
     span: EnteredSpan,
@@ -2321,6 +2323,8 @@ impl Renderer for GlesRenderer {
             transform,
             size: output_size,
             tex_program_override: None,
+            #[cfg(all(feature = "wayland_frontend", feature = "backend_drm"))]
+            tracked_buffers: Vec::new(),
             finished: AtomicBool::new(false),
 
             span,
@@ -2541,6 +2545,13 @@ impl Frame for GlesFrame<'_, '_> {
         self.renderer.wait(sync)
     }
 
+    #[cfg(all(feature = "wayland_frontend", feature = "backend_drm"))]
+    fn track_buffer(&mut self, buffer: &crate::backend::renderer::utils::Buffer) {
+        if buffer.has_explicit_release() && !self.tracked_buffers.iter().any(|b| b.ptr_eq(buffer)) {
+            self.tracked_buffers.push(buffer.clone());
+        }
+    }
+
     #[profiling::function]
     fn finish(mut self) -> Result<SyncPoint, Self::Error> {
         self.finish_internal()
@@ -2548,6 +2559,32 @@ impl Frame for GlesFrame<'_, '_> {
 }
 
 impl GlesFrame<'_, '_> {
+    #[cfg(all(feature = "wayland_frontend", feature = "backend_drm"))]
+    fn attach_release_sync(
+        tracked_buffers: &mut Vec<crate::backend::renderer::utils::Buffer>,
+        sync: &SyncPoint,
+    ) {
+        use std::os::fd::AsFd;
+
+        if tracked_buffers.is_empty() {
+            return;
+        }
+        if sync.is_reached() {
+            tracked_buffers.clear();
+            return;
+        }
+        if let Some(fence) = sync.export() {
+            for buffer in tracked_buffers.drain(..) {
+                buffer.add_release_fence(fence.as_fd());
+            }
+        } else {
+            if let Err(err) = sync.wait() {
+                warn!(?err, "Interrupted waiting for unexportable frame sync point");
+            }
+            tracked_buffers.clear();
+        }
+    }
+
     #[profiling::function]
     fn finish_internal(&mut self) -> Result<SyncPoint, GlesError> {
         let _guard = self.span.enter();
@@ -2570,14 +2607,15 @@ impl GlesFrame<'_, '_> {
         }
 
         // delayed destruction until the next frame rendering.
-        {
+        let cleanup_res = {
             let scope = self
                 .renderer
                 .profiler
                 .enter(gpu_span_location!("cleanup"), &self.renderer.gl);
-            self.renderer.cleanup()?;
+            let res = self.renderer.cleanup();
             self.renderer.profiler.exit(&self.renderer.gl, scope);
-        }
+            res
+        };
 
         self.renderer.profiler.exit(&self.renderer.gl, finish_gpu_span);
         if let Some(span) = self.gpu_span.take() {
@@ -2586,8 +2624,11 @@ impl GlesFrame<'_, '_> {
 
         // if we support egl fences we should use it
         if let Some(sync_point) = self.renderer.export_sync_point() {
+            #[cfg(all(feature = "wayland_frontend", feature = "backend_drm"))]
+            Self::attach_release_sync(&mut self.tracked_buffers, &sync_point);
             // Sync after glFlush in export_sync_point() and right before returning.
             self.renderer.profiler.sync_gpu(&self.renderer.gl);
+            cleanup_res?;
             return Ok(sync_point);
         }
 
@@ -2597,6 +2638,9 @@ impl GlesFrame<'_, '_> {
         unsafe {
             self.renderer.gl.Finish();
         }
+        #[cfg(all(feature = "wayland_frontend", feature = "backend_drm"))]
+        self.tracked_buffers.clear();
+        cleanup_res?;
         Ok(SyncPoint::signaled())
     }
 

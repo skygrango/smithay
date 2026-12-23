@@ -224,6 +224,15 @@ impl<B: Buffer> Clone for ScanoutBuffer<B> {
 }
 
 impl<B: Buffer> ScanoutBuffer<B> {
+    fn same_buffer(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Wayland(a), Self::Wayland(b)) => a.ptr_eq(b),
+            (Self::Swapchain(a), Self::Swapchain(b)) => Arc::ptr_eq(a, b),
+            (Self::Cursor(a), Self::Cursor(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
     fn acquire_point(
         &self,
         signaled_fence: Option<&Arc<OwnedFd>>,
@@ -767,14 +776,14 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
         supports_fencing: bool,
         allow_partial_update: bool,
     ) -> impl IntoIterator<Item = super::PlaneState<'a>> {
-        for (_, state) in self.planes.iter_mut().filter(|(_, state)| !state.skip) {
-            if let Some(config) = state.config.as_mut() {
-                // Try to extract a native fence out of the supplied sync point if any
-                // If the sync point has no native fence or the surface does not support
-                // fencing force a wait
-                if let Some((sync, fence)) = config.sync.as_mut() {
-                    if supports_fencing && fence.is_none() {
-                        *fence = sync.export().map(Arc::new);
+        if supports_fencing {
+            for (_, state) in self.planes.iter_mut().filter(|(_, state)| !state.skip) {
+                if let Some(config) = state.config.as_mut() {
+                    // Try to extract a native fence out of the supplied sync point if any.
+                    if let Some((sync, fence)) = config.sync.as_mut() {
+                        if fence.is_none() {
+                            *fence = sync.export().map(Arc::new);
+                        }
                     }
                 }
             }
@@ -817,10 +826,14 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
                     transform: config.properties.transform,
                     damage_clips: config.damage_clips.as_ref().map(|d| d.blob()),
                     fb: *config.buffer.as_ref(),
-                    fence: config
-                        .sync
-                        .as_ref()
-                        .and_then(|(_, fence)| fence.as_ref().map(|fence| fence.as_fd())),
+                    fence: if supports_fencing {
+                        config
+                            .sync
+                            .as_ref()
+                            .and_then(|(_, fence)| fence.as_ref().map(|fence| fence.as_fd()))
+                    } else {
+                        None
+                    },
                 }),
             })
     }
@@ -1098,6 +1111,26 @@ where
     <F as ExportFramebuffer<A::Buffer>>::Error: std::error::Error + Send + Sync,
     G: AsFd + Clone,
 {
+    fn create_signaled_fence(surface: &DrmSurface) -> Option<Arc<OwnedFd>> {
+        match surface.create_syncobj(true) {
+            Ok(signaled_syncobj) => match surface.syncobj_to_fd(signaled_syncobj, true) {
+                Ok(signaled_fence) => {
+                    let _ = surface.destroy_syncobj(signaled_syncobj);
+                    Some(Arc::new(signaled_fence))
+                }
+                Err(err) => {
+                    tracing::warn!(?err, "failed to export signaled syncobj");
+                    let _ = surface.destroy_syncobj(signaled_syncobj);
+                    None
+                }
+            },
+            Err(err) => {
+                tracing::warn!(?err, "failed to create signaled syncobj");
+                None
+            }
+        }
+    }
+
     /// Initialize a new [`DrmCompositor`].
     ///
     /// The [`OutputModeSource`] can be created from an [`Output`](crate::output::Output), which will automatically track
@@ -1129,24 +1162,6 @@ where
         cursor_size: Size<u32, BufferCoords>,
         gbm: Option<GbmDevice<G>>,
     ) -> FrameResult<Self, A, F> {
-        let signaled_fence = match surface.create_syncobj(true) {
-            Ok(signaled_syncobj) => match surface.syncobj_to_fd(signaled_syncobj, true) {
-                Ok(signaled_fence) => {
-                    let _ = surface.destroy_syncobj(signaled_syncobj);
-                    Some(Arc::new(signaled_fence))
-                }
-                Err(err) => {
-                    tracing::warn!(?err, "failed to export signaled syncobj");
-                    let _ = surface.destroy_syncobj(signaled_syncobj);
-                    None
-                }
-            },
-            Err(err) => {
-                tracing::warn!(?err, "failed to create signaled syncobj");
-                None
-            }
-        };
-
         let span = info_span!(
             parent: None,
             "drm_compositor",
@@ -1206,6 +1221,9 @@ where
                 })?
             && plane_has_property(&*surface, surface.plane(), "IN_FENCE_FD")?
             && !(is_nvidia && nvidia_drm_version().unwrap_or((0, 0, 0)) < (560, 35, 3));
+        let signaled_fence = supports_fencing
+            .then(|| Self::create_signaled_fence(&surface))
+            .flatten();
 
         for format in color_formats {
             debug!("Testing color format: {}", format);
@@ -1314,24 +1332,6 @@ where
         cursor_size: Size<u32, BufferCoords>,
         gbm: Option<GbmDevice<G>>,
     ) -> FrameResult<Self, A, F> {
-        let signaled_fence = match surface.create_syncobj(true) {
-            Ok(signaled_syncobj) => match surface.syncobj_to_fd(signaled_syncobj, true) {
-                Ok(signaled_fence) => {
-                    let _ = surface.destroy_syncobj(signaled_syncobj);
-                    Some(Arc::new(signaled_fence))
-                }
-                Err(err) => {
-                    tracing::warn!(?err, "failed to export signaled syncobj");
-                    let _ = surface.destroy_syncobj(signaled_syncobj);
-                    None
-                }
-            },
-            Err(err) => {
-                tracing::warn!(?err, "failed to create signaled syncobj");
-                None
-            }
-        };
-
         let span = info_span!(
             parent: None,
             "drm_compositor",
@@ -1389,6 +1389,9 @@ where
                 })?
             && plane_has_property(&*surface, surface.plane(), "IN_FENCE_FD")?
             && !(is_nvidia && nvidia_drm_version().unwrap_or((0, 0, 0)) < (560, 35, 3));
+        let signaled_fence = supports_fencing
+            .then(|| Self::create_signaled_fence(&surface))
+            .flatten();
 
         let (swapchain, is_opaque) = Self::test_format(
             &surface,
@@ -4030,7 +4033,11 @@ where
                     state
                         .config
                         .as_ref()
-                        .map(|c| is_compatible && c.buffer.fb == config.buffer.fb)
+                        .map(|c| {
+                            is_compatible
+                                && c.buffer.fb == config.buffer.fb
+                                && c.buffer.buffer.same_buffer(&config.buffer.buffer)
+                        })
                         .unwrap_or(false)
                 })
                 .unwrap_or(false);

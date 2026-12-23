@@ -349,6 +349,16 @@ pub trait Frame {
     /// Wait for a [`SyncPoint`] to be signaled
     fn wait(&mut self, sync: &sync::SyncPoint) -> Result<(), Self::Error>;
 
+    /// Track a Wayland [`Buffer`](utils::Buffer) read during this frame so its
+    /// explicit syncobj `release_point` is deferred until the frame's GPU work
+    /// completes.
+    ///
+    /// Renderers that execute work asynchronously on a GPU should override this
+    /// method and attach the frame's completion fence to tracked buffers on
+    /// finish (or wait before dropping them if native fences are unavailable).
+    #[cfg(all(feature = "wayland_frontend", feature = "backend_drm"))]
+    fn track_buffer(&mut self, _buffer: &utils::Buffer) {}
+
     /// Finish this [`Frame`] returning any error that may happen during any cleanup.
     ///
     /// Dropping the frame instead may result in any of the following and is implementation dependent:

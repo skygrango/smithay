@@ -364,3 +364,76 @@ impl Blocker for DrmSyncPointBlocker {
         }
     }
 }
+
+/// Merge two Linux `sync_file` fds into a single `sync_file` that signals once both input fences signal.
+///
+/// Uses `SYNC_IOC_MERGE` (`<linux/sync_file.h>`).
+pub(crate) fn merge_sync_files(fd1: BorrowedFd<'_>, fd2: BorrowedFd<'_>) -> io::Result<OwnedFd> {
+    use rustix::ioctl::{Updater, ioctl, opcode::read_write};
+    use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+
+    #[repr(C)]
+    struct SyncMergeData {
+        name: [u8; 32],
+        fd2: i32,
+        fence: i32,
+        flags: u32,
+        pad: u32,
+    }
+
+    const _: () = assert!(std::mem::size_of::<SyncMergeData>() == 48);
+
+    const SYNC_IOC_MAGIC: u8 = b'>';
+    const SYNC_IOC_MERGE: rustix::ioctl::Opcode = read_write::<SyncMergeData>(SYNC_IOC_MAGIC, 3);
+
+    let mut data = SyncMergeData {
+        name: *b"smithay-release\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0",
+        fd2: fd2.as_raw_fd(),
+        fence: -1,
+        flags: 0,
+        pad: 0,
+    };
+
+    // SAFETY: `fd1` and `fd2` are valid sync_file fds; `SyncMergeData` matches
+    // `struct sync_merge_data` from Linux `<linux/sync_file.h>`.
+    unsafe {
+        ioctl(fd1, Updater::<SYNC_IOC_MERGE, _>::new(&mut data))?;
+    }
+
+    if data.fence < 0 {
+        return Err(io::Error::other("SYNC_IOC_MERGE returned invalid fd"));
+    }
+
+    // SAFETY: `SYNC_IOC_MERGE` returns a newly created owned sync_file fd in `data.fence`.
+    Ok(unsafe { OwnedFd::from_raw_fd(data.fence as RawFd) })
+}
+
+/// Non-blocking check whether a Linux `sync_file` fd is already signaled (or errored).
+pub(crate) fn is_sync_file_signaled(fd: BorrowedFd<'_>) -> bool {
+    let mut fds = [rustix::event::PollFd::new(&fd, rustix::event::PollFlags::IN)];
+    let zero = rustix::time::Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    match rustix::event::poll(&mut fds, Some(&zero)) {
+        Ok(n) if n > 0 => {
+            let revents = fds[0].revents();
+            revents.contains(rustix::event::PollFlags::IN)
+                || revents.contains(rustix::event::PollFlags::ERR)
+                || revents.contains(rustix::event::PollFlags::HUP)
+        }
+        _ => false,
+    }
+}
+
+/// Block until a Linux `sync_file` fd is signaled (retrying on `EINTR`).
+pub(crate) fn wait_sync_file(fd: BorrowedFd<'_>) -> io::Result<()> {
+    loop {
+        let mut fds = [rustix::event::PollFd::new(&fd, rustix::event::PollFlags::IN)];
+        match rustix::event::poll(&mut fds, None) {
+            Ok(_) => return Ok(()),
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+}

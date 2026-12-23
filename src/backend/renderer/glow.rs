@@ -372,6 +372,11 @@ impl Frame for GlowFrame<'_, '_> {
         self.frame.as_mut().unwrap().wait(sync)
     }
 
+    #[cfg(all(feature = "wayland_frontend", feature = "backend_drm"))]
+    fn track_buffer(&mut self, buffer: &crate::backend::renderer::utils::Buffer) {
+        self.frame.as_mut().unwrap().track_buffer(buffer);
+    }
+
     #[profiling::function]
     fn finish(mut self) -> Result<sync::SyncPoint, Self::Error> {
         self.finish_internal()

@@ -459,15 +459,21 @@ where
         _cache: Option<&UserDataMap>,
     ) -> Result<(), R::Error> {
         match self.texture {
-            WaylandSurfaceTexture::Texture(ref texture) => frame.render_texture_from_to(
-                texture,
-                src,
-                dst,
-                damage,
-                opaque_regions,
-                self.buffer_transform,
-                self.alpha,
-            ),
+            WaylandSurfaceTexture::Texture(ref texture) => {
+                #[cfg(feature = "backend_drm")]
+                if !damage.is_empty() && self.buffer.has_explicit_release() {
+                    frame.track_buffer(&self.buffer);
+                }
+                frame.render_texture_from_to(
+                    texture,
+                    src,
+                    dst,
+                    damage,
+                    opaque_regions,
+                    self.buffer_transform,
+                    self.alpha,
+                )
+            }
             WaylandSurfaceTexture::SolidColor(color) => frame.draw_solid(dst, damage, color * self.alpha),
         }
     }
