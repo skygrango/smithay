@@ -66,7 +66,7 @@ impl DrmTimelineDeviceSpecific {
         self.device = WeakDrmDeviceFd::new();
         // trigger event fds
         for eventfd in self.event_fds.drain(..).filter_map(|(_, x)| Weak::upgrade(&x)) {
-            let _ = rustix::io::write(&eventfd, &[1]);
+            let _ = rustix::io::write(&eventfd, &1u64.to_ne_bytes());
         }
     }
 }
@@ -171,12 +171,16 @@ impl DrmSyncPoint {
 
     /// Wait for sync point.
     pub fn wait(&self, timeout_nsec: i64) -> io::Result<()> {
-        let ctx = self.timeline.0.dev_ctx.lock().unwrap();
-        ctx.device
-            .upgrade()
-            .ok_or::<io::Error>(io::ErrorKind::InvalidInput.into())?
-            .syncobj_timeline_wait(&[ctx.syncobj], &[self.point], timeout_nsec, false, false, false)?;
-        Ok(())
+        let device = {
+            let ctx = self.timeline.0.dev_ctx.lock().unwrap();
+            ctx.device
+                .upgrade()
+                .ok_or::<io::Error>(io::ErrorKind::InvalidInput.into())?
+        };
+        let syncobj = device.fd_to_syncobj(self.timeline.0.timeline_fd.as_fd(), false)?;
+        let res = device.syncobj_timeline_wait(&[syncobj], &[self.point], timeout_nsec, false, true, false);
+        let _ = device.destroy_syncobj(syncobj);
+        res.map(|_| ())
     }
 
     /// Export DRM sync file for sync point.
@@ -256,6 +260,14 @@ impl DrmSyncPoint {
         res
     }
 
+    /// Query whether this sync point has already been signaled.
+    pub fn is_signaled(&self) -> bool {
+        self.timeline
+            .query_signalled_point()
+            .ok()
+            .is_some_and(|point| point >= self.point)
+    }
+
     /// Create an [`calloop::EventSource`] and [`Blocker`] for this sync point.
     ///
     /// This will fail if `drmSyncobjEventfd` isn't supported by the device. See
@@ -276,10 +288,7 @@ impl DrmSyncPoint {
 
 impl Fence for DrmSyncPoint {
     fn is_signaled(&self) -> bool {
-        self.timeline
-            .query_signalled_point()
-            .ok()
-            .is_some_and(|point| point >= self.point)
+        DrmSyncPoint::is_signaled(self)
     }
 
     fn wait(&self) -> Result<(), Interrupted> {

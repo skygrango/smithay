@@ -90,6 +90,12 @@ impl<T> CachedState<T> {
     pub fn pending(&mut self) -> &mut T {
         &mut self.pending
     }
+
+    /// Drain all cached (committed but not yet applied) states for `T`
+    #[cfg(feature = "backend_drm")]
+    pub(crate) fn drain_cache(&mut self) -> impl Iterator<Item = T> + '_ {
+        self.cache.drain(..).map(|(_, state)| state)
+    }
 }
 
 trait Cache: Downcast {
