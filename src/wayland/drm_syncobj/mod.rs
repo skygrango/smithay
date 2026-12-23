@@ -59,7 +59,7 @@ use wayland_server::{
 };
 
 use super::{
-    compositor::{self, BufferAssignment, Cacheable, HookId, SurfaceAttributes, with_states},
+    compositor::{self, BufferAssignment, Cacheable, SurfaceAttributes, with_states},
     dmabuf::get_dmabuf,
 };
 use crate::{
@@ -93,6 +93,14 @@ pub struct DrmSyncobjGlobalData {
     filter: Box<dyn for<'c> Fn(&'c Client) -> bool + Send + Sync>,
 }
 
+fn signal_release_point(release_point: Option<DrmSyncPoint>) {
+    if let Some(release_point) = release_point {
+        if let Err(err) = release_point.signal() {
+            tracing::error!("Failed to signal syncobj release point: {}", err);
+        }
+    }
+}
+
 /// Pending DRM syncobj sync point state
 #[derive(Debug, Default)]
 pub struct DrmSyncobjCachedState {
@@ -100,6 +108,14 @@ pub struct DrmSyncobjCachedState {
     pub acquire_point: Option<DrmSyncPoint>,
     /// Timeline point to be signaled when server is done with buffer
     pub release_point: Option<DrmSyncPoint>,
+    /// Whether the commit included a `wl_surface.attach` (new buffer or null).
+    buffer_assigned: bool,
+}
+
+impl Drop for DrmSyncobjCachedState {
+    fn drop(&mut self) {
+        signal_release_point(self.release_point.take());
+    }
 }
 
 impl Cacheable for DrmSyncobjCachedState {
@@ -107,18 +123,16 @@ impl Cacheable for DrmSyncobjCachedState {
         Self {
             acquire_point: self.acquire_point.take(),
             release_point: self.release_point.take(),
+            buffer_assigned: std::mem::take(&mut self.buffer_assigned),
         }
     }
 
-    fn merge_into(self, into: &mut Self, _dh: &DisplayHandle) {
-        if self.acquire_point.is_some() && self.release_point.is_some() {
-            if let Some(release_point) = &into.release_point {
-                if let Err(err) = release_point.signal() {
-                    tracing::error!("Failed to signal syncobj release point: {}", err);
-                }
-            }
-            into.acquire_point = self.acquire_point;
-            into.release_point = self.release_point;
+    fn merge_into(mut self, into: &mut Self, _dh: &DisplayHandle) {
+        if self.buffer_assigned || self.acquire_point.is_some() || self.release_point.is_some() {
+            signal_release_point(into.release_point.take());
+            into.acquire_point = self.acquire_point.take();
+            into.release_point = self.release_point.take();
+            into.buffer_assigned = true;
         }
     }
 }
@@ -230,48 +244,58 @@ where
 
 fn commit_hook<D: DrmSyncobjHandler>(_data: &mut D, _dh: &DisplayHandle, surface: &WlSurface) {
     compositor::with_states(surface, |states| {
-        let mut cached = states.cached_state.get::<SurfaceAttributes>();
+        let (has_buffer_assignment, new_buffer_is_dmabuf) = {
+            let mut attrs_cached = states.cached_state.get::<SurfaceAttributes>();
+            match attrs_cached.pending().buffer.as_ref() {
+                Some(BufferAssignment::NewBuffer(buffer)) => (true, Some(get_dmabuf(buffer).is_ok())),
+                Some(BufferAssignment::Removed) => (true, None),
+                None => (false, None),
+            }
+        };
+
+        let mut cached = states.cached_state.get::<DrmSyncobjCachedState>();
         let pending = cached.pending();
-        let new_buffer = pending.buffer.as_ref().and_then(|buffer| match buffer {
-            BufferAssignment::NewBuffer(buffer) => Some(buffer),
-            _ => None,
-        });
+        pending.buffer_assigned = has_buffer_assignment;
+
         if let Some(data) = states
             .data_map
             .get::<RefCell<Option<WpLinuxDrmSyncobjSurfaceV1>>>()
         {
             if let Some(syncobj_surface) = data.borrow().as_ref() {
-                let mut cached = states.cached_state.get::<DrmSyncobjCachedState>();
-                let pending = cached.pending();
-                if pending.acquire_point.is_some() && new_buffer.is_none() {
-                    syncobj_surface.post_error(
-                        wp_linux_drm_syncobj_surface_v1::Error::NoBuffer,
-                        "acquire point without buffer",
-                    );
-                } else if pending.acquire_point.is_some() && pending.release_point.is_none() {
-                    syncobj_surface.post_error(
-                        wp_linux_drm_syncobj_surface_v1::Error::NoReleasePoint,
-                        "acquire point without release point",
-                    );
-                } else if pending.acquire_point.is_none() && pending.release_point.is_some() {
-                    syncobj_surface.post_error(
-                        wp_linux_drm_syncobj_surface_v1::Error::NoAcquirePoint,
-                        "release point without acquire point",
-                    );
-                } else if let (Some(acquire), Some(release)) =
-                    (pending.acquire_point.as_ref(), pending.release_point.as_ref())
-                {
-                    if acquire.timeline == release.timeline && release.point <= acquire.point {
+                match (
+                    new_buffer_is_dmabuf,
+                    &pending.acquire_point,
+                    &pending.release_point,
+                ) {
+                    (None, None, None) => {}
+                    (None, Some(_), _) | (None, _, Some(_)) => {
                         syncobj_surface.post_error(
-                            wp_linux_drm_syncobj_surface_v1::Error::ConflictingPoints,
-                            format!(
-                                "release point {} is not greater than acquire point {}",
-                                release.point, acquire.point
-                            ),
+                            wp_linux_drm_syncobj_surface_v1::Error::NoBuffer,
+                            "sync point without buffer",
                         );
                     }
-                    if let Some(buffer) = new_buffer {
-                        if get_dmabuf(buffer).is_err() {
+                    (Some(_), None, _) => {
+                        syncobj_surface.post_error(
+                            wp_linux_drm_syncobj_surface_v1::Error::NoAcquirePoint,
+                            "buffer without acquire point",
+                        );
+                    }
+                    (Some(_), Some(_), None) => {
+                        syncobj_surface.post_error(
+                            wp_linux_drm_syncobj_surface_v1::Error::NoReleasePoint,
+                            "buffer without release point",
+                        );
+                    }
+                    (Some(is_dmabuf), Some(acquire), Some(release)) => {
+                        if acquire.timeline == release.timeline && release.point <= acquire.point {
+                            syncobj_surface.post_error(
+                                wp_linux_drm_syncobj_surface_v1::Error::ConflictingPoints,
+                                format!(
+                                    "release point {} is not greater than acquire point {}",
+                                    release.point, acquire.point
+                                ),
+                            );
+                        } else if !is_dmabuf {
                             syncobj_surface.post_error(
                                 wp_linux_drm_syncobj_surface_v1::Error::UnsupportedBuffer,
                                 "sync points with non-dmabuf buffer",
@@ -287,16 +311,12 @@ fn commit_hook<D: DrmSyncobjHandler>(_data: &mut D, _dh: &DisplayHandle, surface
 fn destruction_hook<D: DrmSyncobjHandler>(_data: &mut D, surface: &WlSurface) {
     compositor::with_states(surface, |states| {
         let mut cached = states.cached_state.get::<DrmSyncobjCachedState>();
-        if let Some(release_point) = &cached.pending().release_point {
-            if let Err(err) = release_point.signal() {
-                tracing::error!("Failed to signal syncobj release point: {}", err);
-            }
-        }
-        if let Some(release_point) = &cached.current().release_point {
-            if let Err(err) = release_point.signal() {
-                tracing::error!("Failed to signal syncobj release point: {}", err);
-            }
-        }
+        cached.pending().acquire_point = None;
+        signal_release_point(cached.pending().release_point.take());
+        // Dropping each drained cached state signals its `release_point` via `Drop`.
+        for _ in cached.drain_cache() {}
+        cached.current().acquire_point = None;
+        signal_release_point(cached.current().release_point.take());
     });
 }
 
@@ -331,22 +351,27 @@ where
                     );
                     return;
                 }
-                let commit_hook_id = compositor::add_pre_commit_hook::<D, _>(&surface, commit_hook);
-                let destruction_hook_id =
-                    compositor::add_destruction_hook::<D, _>(&surface, destruction_hook);
                 let syncobj_surface = data_init.init::<_, _>(
                     id,
                     DrmSyncobjSurfaceData {
                         surface: surface.downgrade(),
-                        commit_hook_id,
-                        destruction_hook_id,
                     },
                 );
-                with_states(&surface, |states| {
-                    states
+                let first_attach = with_states(&surface, |states| {
+                    let inserted = states
                         .data_map
-                        .insert_if_missing(|| RefCell::new(Some(syncobj_surface)))
+                        .insert_if_missing(|| RefCell::new(None::<WpLinuxDrmSyncobjSurfaceV1>));
+                    *states
+                        .data_map
+                        .get::<RefCell<Option<WpLinuxDrmSyncobjSurfaceV1>>>()
+                        .unwrap()
+                        .borrow_mut() = Some(syncobj_surface);
+                    inserted
                 });
+                if first_attach {
+                    compositor::add_pre_commit_hook::<D, _>(&surface, commit_hook);
+                    compositor::add_destruction_hook::<D, _>(&surface, destruction_hook);
+                }
             }
             wp_linux_drm_syncobj_manager_v1::Request::ImportTimeline { id, fd } => {
                 if let Some(state) = state.drm_syncobj_state() {
@@ -385,8 +410,6 @@ where
 #[derive(Debug)]
 pub struct DrmSyncobjSurfaceData {
     surface: WlWeak<WlSurface>,
-    commit_hook_id: HookId,
-    destruction_hook_id: HookId,
 }
 
 impl<D> Dispatch2<WpLinuxDrmSyncobjSurfaceV1, D> for DrmSyncobjSurfaceData
@@ -405,8 +428,6 @@ where
         match request {
             wp_linux_drm_syncobj_surface_v1::Request::Destroy => {
                 if let Ok(surface) = self.surface.upgrade() {
-                    compositor::remove_pre_commit_hook(&surface, &self.commit_hook_id);
-                    compositor::remove_destruction_hook(&surface, &self.destruction_hook_id);
                     with_states(&surface, |states| {
                         *states
                             .data_map
@@ -417,11 +438,7 @@ where
                         // be cleared.
                         let mut cached = states.cached_state.get::<DrmSyncobjCachedState>();
                         cached.pending().acquire_point = None;
-                        if let Some(release_point) = cached.pending().release_point.take() {
-                            if let Err(err) = release_point.signal() {
-                                tracing::error!("Failed to signal syncobj release point: {}", err);
-                            }
-                        }
+                        signal_release_point(cached.pending().release_point.take());
                     });
                 }
             }

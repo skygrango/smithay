@@ -262,10 +262,22 @@ impl RendererSurfaceState {
         let new_buffer = matches!(attrs.buffer, Some(BufferAssignment::NewBuffer(_)));
         match attrs.buffer.take() {
             Some(BufferAssignment::NewBuffer(buffer)) => {
+                #[cfg(feature = "backend_drm")]
+                let sync_points = (
+                    syncobj_state.acquire_point.take(),
+                    syncobj_state.release_point.take(),
+                );
+
                 self.buffer_dimensions = buffer_dimensions(&buffer);
                 if self.buffer_dimensions.is_none() {
                     // This results in us rendering nothing (can happen e.g. for failed egl-buffer-calls),
                     // but it is better than crashing the compositor for a bad buffer
+                    #[cfg(feature = "backend_drm")]
+                    if let Some(release_point) = sync_points.1 {
+                        if let Err(err) = release_point.signal() {
+                            error!("Failed to signal syncobj release point: {}", err);
+                        }
+                    }
                     self.reset();
                     return;
                 }
@@ -274,10 +286,7 @@ impl RendererSurfaceState {
                 self.buffer_transform = attrs.buffer_transform.into();
 
                 #[cfg(feature = "backend_drm")]
-                let sync = match (
-                    syncobj_state.acquire_point.take(),
-                    syncobj_state.release_point.take(),
-                ) {
+                let sync = match sync_points {
                     (Some(acquire_point), Some(release_point)) => Some(Arc::new(ExplicitSync {
                         acquire_point,
                         release_point,
@@ -311,6 +320,15 @@ impl RendererSurfaceState {
                 self.textures.clear();
             }
             Some(BufferAssignment::Removed) => {
+                #[cfg(feature = "backend_drm")]
+                {
+                    syncobj_state.acquire_point = None;
+                    if let Some(release_point) = syncobj_state.release_point.take() {
+                        if let Err(err) = release_point.signal() {
+                            error!("Failed to signal syncobj release point: {}", err);
+                        }
+                    }
+                }
                 self.reset();
                 return;
             }
