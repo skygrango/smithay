@@ -237,6 +237,16 @@ impl<B: Buffer> ScanoutBuffer<B> {
         }
         None
     }
+
+    #[inline]
+    fn same_buffer(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Wayland(a), Self::Wayland(b)) => a.ptr_eq(b),
+            (Self::Swapchain(a), Self::Swapchain(b)) => Arc::ptr_eq(a, b),
+            (Self::Cursor(a), Self::Cursor(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
 }
 
 impl<B: Buffer> ScanoutBuffer<B> {
@@ -4022,7 +4032,10 @@ where
         // We can only skip the plane update if we have no damage and if
         // the src/dst/alpha properties are unchanged. Also we can not skip if
         // the fb did change (this includes the case where we previously
-        // had not assigned anything to the plane)
+        // had not assigned anything to the plane) or if the underlying buffer
+        // wrapper changed (e.g. re-attaching the same wl_buffer with new
+        // explicit sync points so the old release point can be signaled and
+        // the new one is kept alive for scan-out).
         let skip = !has_element_damage
             && previous_state
                 .plane_state(plane.handle)
@@ -4030,7 +4043,11 @@ where
                     state
                         .config
                         .as_ref()
-                        .map(|c| is_compatible && c.buffer.fb == config.buffer.fb)
+                        .map(|c| {
+                            is_compatible
+                                && c.buffer.fb == config.buffer.fb
+                                && c.buffer.buffer.same_buffer(&config.buffer.buffer)
+                        })
                         .unwrap_or(false)
                 })
                 .unwrap_or(false);

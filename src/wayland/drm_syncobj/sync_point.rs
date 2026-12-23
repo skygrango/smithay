@@ -355,3 +355,91 @@ impl Blocker for DrmSyncPointBlocker {
         }
     }
 }
+
+/// Merge two DRM `sync_file` file descriptors into a new `sync_file` that signals
+/// once both input fences have signaled (via `SYNC_IOC_MERGE`).
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "android"))]
+pub fn merge_sync_files(a: BorrowedFd<'_>, b: BorrowedFd<'_>) -> io::Result<OwnedFd> {
+    use rustix::io::Errno;
+    use rustix::ioctl::{Updater, ioctl, opcode::read_write};
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    #[repr(C)]
+    struct SyncMergeData {
+        name: [u8; 32],
+        fd2: i32,
+        fence: i32,
+        flags: u32,
+        pad: u32,
+    }
+    const _: () = assert!(std::mem::size_of::<SyncMergeData>() == 48);
+
+    const SYNC_IOC_MAGIC: u8 = b'>';
+    const SYNC_IOC_MERGE: rustix::ioctl::Opcode = read_write::<SyncMergeData>(SYNC_IOC_MAGIC, 3);
+
+    let mut name = [0u8; 32];
+    let label = b"smithay release";
+    name[..label.len()].copy_from_slice(label);
+
+    let mut data = SyncMergeData {
+        name,
+        fd2: b.as_raw_fd(),
+        fence: -1,
+        flags: 0,
+        pad: 0,
+    };
+
+    loop {
+        // SAFETY: `a` is a valid sync_file fd; `SyncMergeData` matches Linux's
+        // `struct sync_merge_data` ABI for `SYNC_IOC_MERGE`.
+        match unsafe { ioctl(a, Updater::<SYNC_IOC_MERGE, _>::new(&mut data)) } {
+            Ok(()) => {
+                if data.fence < 0 {
+                    return Err(io::Error::from_raw_os_error(libc::EINVAL));
+                }
+                // SAFETY: `SYNC_IOC_MERGE` returns a newly created `O_CLOEXEC` fd on success.
+                return Ok(unsafe { OwnedFd::from_raw_fd(data.fence) });
+            }
+            Err(Errno::INTR | Errno::AGAIN) => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+}
+
+/// Merge two DRM `sync_file` file descriptors into a new `sync_file` that signals
+/// once both input fences have signaled.
+#[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "android")))]
+pub fn merge_sync_files(_a: BorrowedFd<'_>, _b: BorrowedFd<'_>) -> io::Result<OwnedFd> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
+}
+
+/// Non-blocking check whether a DRM `sync_file` fd has already signaled.
+pub(crate) fn is_sync_file_signaled(fd: BorrowedFd<'_>) -> bool {
+    let mut pollfd = [rustix::event::PollFd::new(&fd, rustix::event::PollFlags::IN)];
+    let timeout = rustix::time::Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    match rustix::event::poll(&mut pollfd, Some(&timeout)) {
+        Ok(n) if n > 0 => {
+            let revents = pollfd[0].revents();
+            revents.contains(rustix::event::PollFlags::IN) || revents.contains(rustix::event::PollFlags::ERR)
+        }
+        _ => false,
+    }
+}
+
+/// Block the current thread until a DRM `sync_file` fd has signaled.
+pub(crate) fn wait_sync_file(fd: BorrowedFd<'_>) {
+    let mut pollfd = [rustix::event::PollFd::new(&fd, rustix::event::PollFlags::IN)];
+    loop {
+        match rustix::event::poll(&mut pollfd, None) {
+            Ok(_) => break,
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(err) => {
+                tracing::warn!(?err, "Failed to poll sync_file fd");
+                break;
+            }
+        }
+    }
+}

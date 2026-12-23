@@ -10,8 +10,12 @@
 //! `true`. Or it won't be possible to create the blocker. This is similar to other
 //! implementations.
 //!
-//! The release fence is signalled when all references to a
-//! [`Buffer`][crate::backend::renderer::utils::Buffer] are dropped.
+//! The release fence is signaled when all references to a
+//! [`Buffer`][crate::backend::renderer::utils::Buffer] are dropped. If any asynchronous
+//! GPU release fences were attached to the [`Buffer`][crate::backend::renderer::utils::Buffer]
+//! (e.g. via [`Frame::track_buffer`][crate::backend::renderer::Frame::track_buffer] or
+//! [`Buffer::add_release_fence`][crate::backend::renderer::utils::Buffer::add_release_fence]),
+//! the merged fence is transferred into the release timeline point instead of signaling immediately.
 //!
 //! ```no_run
 //! # use smithay::wayland::drm_syncobj::*;

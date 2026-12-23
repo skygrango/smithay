@@ -1885,6 +1885,15 @@ impl MultiTexture {
             })
     }
 
+    #[cfg(all(feature = "wayland_frontend", feature = "backend_drm"))]
+    pub(crate) fn import_sync(&self, render_id: &ErasedContextId) -> Option<SyncPoint> {
+        let tex = self.0.lock().unwrap();
+        tex.textures.get(render_id).and_then(|texture| match texture {
+            GpuSingleTexture::Dma { sync, .. } => sync.clone(),
+            GpuSingleTexture::Direct(_) | GpuSingleTexture::Mem { .. } => None,
+        })
+    }
+
     fn reimport<A: GraphicsApi + 'static>(
         &self,
         renderer: &mut <A::Device as ApiDevice>::Renderer,
@@ -2125,6 +2134,11 @@ where
     #[profiling::function]
     fn wait(&mut self, sync: &sync::SyncPoint) -> Result<(), Self::Error> {
         self.frame.as_mut().unwrap().wait(sync).map_err(Error::Render)
+    }
+
+    #[cfg(all(feature = "wayland_frontend", feature = "backend_drm"))]
+    fn track_buffer(&mut self, buffer: &crate::backend::renderer::utils::Buffer) {
+        self.frame.as_mut().unwrap().track_buffer(buffer);
     }
 
     #[profiling::function]

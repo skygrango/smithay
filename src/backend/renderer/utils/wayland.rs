@@ -1,5 +1,9 @@
 #[cfg(feature = "backend_drm")]
-use crate::wayland::drm_syncobj::{DrmSyncPoint, DrmSyncobjCachedState};
+use crate::backend::renderer::sync::SyncPoint;
+#[cfg(feature = "backend_drm")]
+use crate::wayland::drm_syncobj::{
+    DrmSyncPoint, DrmSyncobjCachedState, is_sync_file_signaled, merge_sync_files, wait_sync_file,
+};
 use crate::{
     backend::renderer::{
         ContextId, ErasedContextId, ImportAll, Renderer, Texture, buffer_dimensions, buffer_has_alpha,
@@ -16,6 +20,8 @@ use crate::{
     },
 };
 
+#[cfg(feature = "backend_drm")]
+use std::os::unix::io::{AsFd, BorrowedFd, OwnedFd};
 use std::{
     any::Any,
     collections::{HashMap, hash_map::Entry},
@@ -57,23 +63,47 @@ unsafe impl Send for RendererSurfaceState {}
 unsafe impl Sync for RendererSurfaceState {}
 
 #[derive(Debug)]
-struct InnerBuffer {
-    buffer: WlBuffer,
-    #[cfg(feature = "backend_drm")]
-    acquire_point: Option<DrmSyncPoint>,
-    #[cfg(feature = "backend_drm")]
-    release_point: Option<DrmSyncPoint>,
-}
+struct WlBufferGuard(WlBuffer);
 
-impl Drop for InnerBuffer {
+impl Drop for WlBufferGuard {
     #[inline]
     fn drop(&mut self) {
-        self.buffer.release();
-        #[cfg(feature = "backend_drm")]
-        if let Some(release_point) = &self.release_point {
-            if let Err(err) = release_point.signal() {
-                tracing::error!("Failed to signal syncobj release point: {}", err);
+        self.0.release();
+    }
+}
+
+#[cfg(feature = "backend_drm")]
+#[derive(Debug)]
+struct ExplicitSync {
+    acquire_point: DrmSyncPoint,
+    release_point: DrmSyncPoint,
+    release_fence: Mutex<Option<OwnedFd>>,
+}
+
+#[cfg(feature = "backend_drm")]
+impl Drop for ExplicitSync {
+    fn drop(&mut self) {
+        let sync_file = self
+            .release_fence
+            .get_mut()
+            .unwrap_or_else(|err| err.into_inner())
+            .take();
+        if let Some(sync_file) = sync_file {
+            if !is_sync_file_signaled(sync_file.as_fd()) {
+                match self.release_point.import_sync_file(sync_file.as_fd()) {
+                    Ok(()) => return,
+                    Err(err) => {
+                        warn!(
+                            ?err,
+                            "Failed to import release sync file into syncobj timeline, waiting before signaling"
+                        );
+                        wait_sync_file(sync_file.as_fd());
+                    }
+                }
             }
+        }
+        if let Err(err) = self.release_point.signal() {
+            error!("Failed to signal syncobj release point: {}", err);
         }
     }
 }
@@ -81,20 +111,18 @@ impl Drop for InnerBuffer {
 /// A wayland buffer
 #[derive(Debug, Clone)]
 pub struct Buffer {
-    inner: Arc<InnerBuffer>,
+    buffer: Arc<WlBufferGuard>,
+    #[cfg(feature = "backend_drm")]
+    sync: Option<Arc<ExplicitSync>>,
 }
 
 impl Buffer {
     /// Create a buffer with implicit sync
     pub fn with_implicit(buffer: WlBuffer) -> Self {
         Self {
-            inner: Arc::new(InnerBuffer {
-                buffer,
-                #[cfg(feature = "backend_drm")]
-                acquire_point: None,
-                #[cfg(feature = "backend_drm")]
-                release_point: None,
-            }),
+            buffer: Arc::new(WlBufferGuard(buffer)),
+            #[cfg(feature = "backend_drm")]
+            sync: None,
         }
     }
 
@@ -102,18 +130,98 @@ impl Buffer {
     #[cfg(feature = "backend_drm")]
     pub fn with_explicit(buffer: WlBuffer, acquire_point: DrmSyncPoint, release_point: DrmSyncPoint) -> Self {
         Self {
-            inner: Arc::new(InnerBuffer {
-                buffer,
-                acquire_point: Some(acquire_point),
-                release_point: Some(release_point),
-            }),
+            buffer: Arc::new(WlBufferGuard(buffer)),
+            sync: Some(Arc::new(ExplicitSync {
+                acquire_point,
+                release_point,
+                release_fence: Mutex::new(None),
+            })),
         }
     }
 
     #[cfg(feature = "backend_drm")]
     #[allow(dead_code)]
     pub(crate) fn acquire_point(&self) -> Option<&DrmSyncPoint> {
-        self.inner.acquire_point.as_ref()
+        self.sync.as_ref().map(|sync| &sync.acquire_point)
+    }
+
+    /// Returns the explicit synchronization release point associated with this buffer, if any.
+    #[cfg(feature = "backend_drm")]
+    pub fn release_point(&self) -> Option<&DrmSyncPoint> {
+        self.sync.as_ref().map(|sync| &sync.release_point)
+    }
+
+    #[cfg(feature = "backend_drm")]
+    #[inline]
+    pub(crate) fn has_explicit_release(&self) -> bool {
+        self.sync.is_some()
+    }
+
+    #[cfg(feature = "backend_drm")]
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.buffer, &other.buffer)
+            && match (&self.sync, &other.sync) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+
+    /// Attach a DRM `sync_file` fence fd that must signal before this buffer's
+    /// explicit synchronization release point is signaled.
+    ///
+    /// Multiple fences are merged via `SYNC_IOC_MERGE` so all concurrent GPU
+    /// accesses complete before the client's release timeline point signals.
+    ///
+    /// If this buffer has no explicit release point, this is a no-op.
+    #[cfg(feature = "backend_drm")]
+    pub fn add_release_fence(&self, fd: BorrowedFd<'_>) {
+        let Some(sync) = &self.sync else {
+            return;
+        };
+        let mut fence = sync
+            .release_fence
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let res = match fence.as_ref() {
+            Some(existing) => merge_sync_files(existing.as_fd(), fd),
+            None => fd.try_clone_to_owned(),
+        };
+        match res {
+            Ok(merged) => *fence = Some(merged),
+            Err(err) => {
+                drop(fence);
+                warn!(
+                    ?err,
+                    "Failed to attach release sync file, waiting on fence before release"
+                );
+                wait_sync_file(fd);
+            }
+        }
+    }
+
+    /// Attach a renderer completion [`SyncPoint`] that must be reached before this
+    /// buffer's explicit synchronization release point is signaled.
+    ///
+    /// If `sync` can be exported as a native `sync_file` fd, it is merged into the
+    /// buffer's release fence and transferred asynchronously into the DRM syncobj
+    /// timeline when the buffer is dropped. Otherwise, the fence is waited on
+    /// synchronously.
+    ///
+    /// If this buffer has no explicit release point or `sync` is already reached,
+    /// this is a no-op.
+    #[cfg(feature = "backend_drm")]
+    pub fn add_release_sync(&self, sync: &SyncPoint) {
+        if self.sync.is_none() || sync.is_reached() {
+            return;
+        }
+        if let Some(fd) = sync.export() {
+            self.add_release_fence(fd.as_fd());
+        } else {
+            let _ = sync.wait();
+        }
     }
 }
 
@@ -122,21 +230,21 @@ impl std::ops::Deref for Buffer {
 
     #[inline]
     fn deref(&self) -> &Self::Target {
-        &self.inner.buffer
+        &self.buffer.0
     }
 }
 
 impl PartialEq<WlBuffer> for Buffer {
     #[inline]
     fn eq(&self, other: &WlBuffer) -> bool {
-        self.inner.buffer == *other
+        self.buffer.0 == *other
     }
 }
 
 impl PartialEq<WlBuffer> for &Buffer {
     #[inline]
     fn eq(&self, other: &WlBuffer) -> bool {
-        self.inner.buffer == *other
+        self.buffer.0 == *other
     }
 }
 
@@ -165,16 +273,39 @@ impl RendererSurfaceState {
                 self.buffer_scale = attrs.buffer_scale;
                 self.buffer_transform = attrs.buffer_transform.into();
 
-                if !self.buffer.as_ref().is_some_and(|b| b == buffer) {
-                    self.buffer = Some(Buffer {
-                        inner: Arc::new(InnerBuffer {
-                            buffer,
+                #[cfg(feature = "backend_drm")]
+                let sync = match (
+                    syncobj_state.acquire_point.take(),
+                    syncobj_state.release_point.take(),
+                ) {
+                    (Some(acquire_point), Some(release_point)) => Some(Arc::new(ExplicitSync {
+                        acquire_point,
+                        release_point,
+                        release_fence: Mutex::new(None),
+                    })),
+                    (None, Some(release_point)) => {
+                        if let Err(err) = release_point.signal() {
+                            error!("Failed to signal syncobj release point: {}", err);
+                        }
+                        None
+                    }
+                    _ => None,
+                };
+
+                match &mut self.buffer {
+                    Some(existing) if *existing == buffer => {
+                        #[cfg(feature = "backend_drm")]
+                        {
+                            existing.sync = sync;
+                        }
+                    }
+                    slot => {
+                        *slot = Some(Buffer {
+                            buffer: Arc::new(WlBufferGuard(buffer)),
                             #[cfg(feature = "backend_drm")]
-                            acquire_point: syncobj_state.acquire_point.take(),
-                            #[cfg(feature = "backend_drm")]
-                            release_point: syncobj_state.release_point.take(),
-                        }),
-                    });
+                            sync,
+                        });
+                    }
                 }
 
                 self.textures.clear();
@@ -516,6 +647,15 @@ where
 
                 match renderer.import_buffer(buffer, Some(states), &buffer_damage) {
                     Some(Ok(m)) => {
+                        #[cfg(all(feature = "renderer_multi", feature = "backend_drm"))]
+                        if buffer.has_explicit_release()
+                            && let Some(multi_tex) = (&m as &dyn Any)
+                                .downcast_ref::<crate::backend::renderer::multigpu::MultiTexture>(
+                            )
+                            && let Some(sync) = multi_tex.import_sync(&context_id)
+                        {
+                            buffer.add_release_sync(&sync);
+                        }
                         e.insert(Box::new(m));
                         data.renderer_seen.insert(context_id, data.current_commit());
                     }

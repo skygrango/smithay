@@ -349,6 +349,19 @@ pub trait Frame {
     /// Wait for a [`SyncPoint`] to be signaled
     fn wait(&mut self, sync: &sync::SyncPoint) -> Result<(), Self::Error>;
 
+    /// Register a Wayland [`Buffer`](utils::Buffer) being read by commands recorded
+    /// into this [`Frame`].
+    ///
+    /// Asynchronous GPU renderers should attach the frame's completion
+    /// [`SyncPoint`](sync::SyncPoint) to all tracked buffers when finishing the frame
+    /// (via [`Buffer::add_release_fence`](utils::Buffer::add_release_fence) or
+    /// [`Buffer::add_release_sync`](utils::Buffer::add_release_sync)) so that explicit
+    /// synchronization release points are not signaled before GPU reads complete.
+    ///
+    /// Synchronous renderers may keep the default no-op implementation.
+    #[cfg(all(feature = "wayland_frontend", feature = "backend_drm"))]
+    fn track_buffer(&mut self, _buffer: &utils::Buffer) {}
+
     /// Finish this [`Frame`] returning any error that may happen during any cleanup.
     ///
     /// Dropping the frame instead may result in any of the following and is implementation dependent:
