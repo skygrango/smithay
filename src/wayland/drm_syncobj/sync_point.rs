@@ -66,7 +66,7 @@ impl DrmTimelineDeviceSpecific {
         self.device = WeakDrmDeviceFd::new();
         // trigger event fds
         for eventfd in self.event_fds.drain(..).filter_map(|(_, x)| Weak::upgrade(&x)) {
-            let _ = rustix::io::write(&eventfd, &[1]);
+            let _ = rustix::io::write(&eventfd, &1u64.to_ne_bytes());
         }
     }
 }

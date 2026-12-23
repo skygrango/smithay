@@ -188,11 +188,15 @@ impl DrmSyncobjState {
 
     /// Sets a new `import_device` to import the syncobj fds and wait on them.
     pub fn update_device(&mut self, import_device: DrmDeviceFd) {
-        for timeline in self.known_timelines.iter().filter_map(Weak::upgrade) {
+        self.known_timelines.retain(|weak| {
+            let Some(timeline) = weak.upgrade() else {
+                return false;
+            };
             if let Err(err) = timeline.update_device(&import_device) {
                 warn!(?err, "Failed to update existing timeline");
             }
-        }
+            true
+        });
         self.import_device = Some(import_device);
     }
 
@@ -377,6 +381,7 @@ where
                 if let Some(state) = state.drm_syncobj_state() {
                     match state.import_device.as_ref().map(|dev| DrmTimeline::new(dev, fd)) {
                         Some(Ok(timeline)) => {
+                            state.known_timelines.retain(|t| t.strong_count() > 0);
                             state.known_timelines.push(Arc::downgrade(&timeline.0));
                             data_init.init::<_, _>(id, DrmSyncobjTimelineData { timeline });
                         }
@@ -530,9 +535,15 @@ impl<D: DrmSyncobjHandler> Dispatch2<WpLinuxDrmSyncobjTimelineV1, D> for DrmSync
         _resource: &WpLinuxDrmSyncobjTimelineV1,
     ) {
         if let Some(state) = state.drm_syncobj_state() {
-            state
-                .known_timelines
-                .retain(|t| t.upgrade().is_some_and(|t| !Arc::ptr_eq(&t, &self.timeline.0)))
+            let this = Arc::downgrade(&self.timeline.0);
+            state.known_timelines.retain(|t| {
+                // Keep timelines still referenced by committed `DrmSyncPoint`s even after
+                // the protocol resource is destroyed so `update_device` / `invalidate`
+                // continue to reach them. `self.timeline` is dropped right after this
+                // callback, so it requires at least 2 strong refs to remain tracked.
+                let min_count = usize::from(Weak::ptr_eq(t, &this)) + 1;
+                t.strong_count() >= min_count
+            });
         }
     }
 }

@@ -827,10 +827,14 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
                     transform: config.properties.transform,
                     damage_clips: config.damage_clips.as_ref().map(|d| d.blob()),
                     fb: *config.buffer.as_ref(),
-                    fence: config
-                        .sync
-                        .as_ref()
-                        .and_then(|(_, fence)| fence.as_ref().map(|fence| fence.as_fd())),
+                    fence: supports_fencing
+                        .then(|| {
+                            config
+                                .sync
+                                .as_ref()
+                                .and_then(|(_, fence)| fence.as_ref().map(|fence| fence.as_fd()))
+                        })
+                        .flatten(),
                 }),
             })
     }
@@ -1108,6 +1112,26 @@ where
     <F as ExportFramebuffer<A::Buffer>>::Error: std::error::Error + Send + Sync,
     G: AsFd + Clone,
 {
+    fn create_signaled_fence(surface: &DrmSurface) -> Option<Arc<OwnedFd>> {
+        match surface.create_syncobj(true) {
+            Ok(signaled_syncobj) => match surface.syncobj_to_fd(signaled_syncobj, true) {
+                Ok(signaled_fence) => {
+                    let _ = surface.destroy_syncobj(signaled_syncobj);
+                    Some(Arc::new(signaled_fence))
+                }
+                Err(err) => {
+                    tracing::warn!(?err, "failed to export signaled syncobj");
+                    let _ = surface.destroy_syncobj(signaled_syncobj);
+                    None
+                }
+            },
+            Err(err) => {
+                tracing::warn!(?err, "failed to create signaled syncobj");
+                None
+            }
+        }
+    }
+
     /// Initialize a new [`DrmCompositor`].
     ///
     /// The [`OutputModeSource`] can be created from an [`Output`](crate::output::Output), which will automatically track
@@ -1139,24 +1163,6 @@ where
         cursor_size: Size<u32, BufferCoords>,
         gbm: Option<GbmDevice<G>>,
     ) -> FrameResult<Self, A, F> {
-        let signaled_fence = match surface.create_syncobj(true) {
-            Ok(signaled_syncobj) => match surface.syncobj_to_fd(signaled_syncobj, true) {
-                Ok(signaled_fence) => {
-                    let _ = surface.destroy_syncobj(signaled_syncobj);
-                    Some(Arc::new(signaled_fence))
-                }
-                Err(err) => {
-                    tracing::warn!(?err, "failed to export signaled syncobj");
-                    let _ = surface.destroy_syncobj(signaled_syncobj);
-                    None
-                }
-            },
-            Err(err) => {
-                tracing::warn!(?err, "failed to create signaled syncobj");
-                None
-            }
-        };
-
         let span = info_span!(
             parent: None,
             "drm_compositor",
@@ -1216,6 +1222,8 @@ where
                 })?
             && plane_has_property(&*surface, surface.plane(), "IN_FENCE_FD")?
             && !(is_nvidia && nvidia_drm_version().unwrap_or((0, 0, 0)) < (560, 35, 3));
+
+        let signaled_fence = supports_fencing.then(|| Self::create_signaled_fence(&surface)).flatten();
 
         for format in color_formats {
             debug!("Testing color format: {}", format);
@@ -1324,24 +1332,6 @@ where
         cursor_size: Size<u32, BufferCoords>,
         gbm: Option<GbmDevice<G>>,
     ) -> FrameResult<Self, A, F> {
-        let signaled_fence = match surface.create_syncobj(true) {
-            Ok(signaled_syncobj) => match surface.syncobj_to_fd(signaled_syncobj, true) {
-                Ok(signaled_fence) => {
-                    let _ = surface.destroy_syncobj(signaled_syncobj);
-                    Some(Arc::new(signaled_fence))
-                }
-                Err(err) => {
-                    tracing::warn!(?err, "failed to export signaled syncobj");
-                    let _ = surface.destroy_syncobj(signaled_syncobj);
-                    None
-                }
-            },
-            Err(err) => {
-                tracing::warn!(?err, "failed to create signaled syncobj");
-                None
-            }
-        };
-
         let span = info_span!(
             parent: None,
             "drm_compositor",
@@ -1399,6 +1389,8 @@ where
                 })?
             && plane_has_property(&*surface, surface.plane(), "IN_FENCE_FD")?
             && !(is_nvidia && nvidia_drm_version().unwrap_or((0, 0, 0)) < (560, 35, 3));
+
+        let signaled_fence = supports_fencing.then(|| Self::create_signaled_fence(&surface)).flatten();
 
         let (swapchain, is_opaque) = Self::test_format(
             &surface,
