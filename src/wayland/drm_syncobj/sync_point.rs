@@ -171,12 +171,16 @@ impl DrmSyncPoint {
 
     /// Wait for sync point.
     pub fn wait(&self, timeout_nsec: i64) -> io::Result<()> {
-        let ctx = self.timeline.0.dev_ctx.lock().unwrap();
-        ctx.device
-            .upgrade()
-            .ok_or::<io::Error>(io::ErrorKind::InvalidInput.into())?
-            .syncobj_timeline_wait(&[ctx.syncobj], &[self.point], timeout_nsec, false, false, false)?;
-        Ok(())
+        let device = {
+            let ctx = self.timeline.0.dev_ctx.lock().unwrap();
+            ctx.device
+                .upgrade()
+                .ok_or::<io::Error>(io::ErrorKind::InvalidInput.into())?
+        };
+        let syncobj = device.fd_to_syncobj(self.timeline.0.timeline_fd.as_fd(), false)?;
+        let res = device.syncobj_timeline_wait(&[syncobj], &[self.point], timeout_nsec, false, true, false);
+        let _ = device.destroy_syncobj(syncobj);
+        res.map(|_| ())
     }
 
     /// Export DRM sync file for sync point.

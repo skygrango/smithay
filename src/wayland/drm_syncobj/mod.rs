@@ -110,11 +110,15 @@ pub struct DrmSyncobjCachedState {
     pub release_point: Option<DrmSyncPoint>,
     /// Whether the commit included a `wl_surface.attach` (new buffer or null).
     buffer_assigned: bool,
+    /// Whether this state has been committed (as opposed to uncommitted `pending` state).
+    committed: bool,
 }
 
 impl Drop for DrmSyncobjCachedState {
     fn drop(&mut self) {
-        signal_release_point(self.release_point.take());
+        if self.committed {
+            signal_release_point(self.release_point.take());
+        }
     }
 }
 
@@ -124,6 +128,7 @@ impl Cacheable for DrmSyncobjCachedState {
             acquire_point: self.acquire_point.take(),
             release_point: self.release_point.take(),
             buffer_assigned: std::mem::take(&mut self.buffer_assigned),
+            committed: true,
         }
     }
 
@@ -133,6 +138,7 @@ impl Cacheable for DrmSyncobjCachedState {
             into.acquire_point = self.acquire_point.take();
             into.release_point = self.release_point.take();
             into.buffer_assigned = true;
+            into.committed = true;
         }
     }
 }
@@ -315,9 +321,10 @@ fn commit_hook<D: DrmSyncobjHandler>(_data: &mut D, _dh: &DisplayHandle, surface
 fn destruction_hook<D: DrmSyncobjHandler>(_data: &mut D, surface: &WlSurface) {
     compositor::with_states(surface, |states| {
         let mut cached = states.cached_state.get::<DrmSyncobjCachedState>();
+        // Discard uncommitted pending points without signaling.
         cached.pending().acquire_point = None;
-        signal_release_point(cached.pending().release_point.take());
-        // Dropping each drained cached state signals its `release_point` via `Drop`.
+        cached.pending().release_point = None;
+        // Dropping each drained cached state signals its committed `release_point` via `Drop`.
         for _ in cached.drain_cache() {}
         cached.current().acquire_point = None;
         signal_release_point(cached.current().release_point.take());
@@ -439,11 +446,11 @@ where
                             .get::<RefCell<Option<WpLinuxDrmSyncobjSurfaceV1>>>()
                             .unwrap()
                             .borrow_mut() = None;
-                        // Committed sync points should still be used, but pending points can
-                        // be cleared.
+                        // Committed sync points should still be used, while uncommitted
+                        // pending points are discarded without signaling.
                         let mut cached = states.cached_state.get::<DrmSyncobjCachedState>();
                         cached.pending().acquire_point = None;
-                        signal_release_point(cached.pending().release_point.take());
+                        cached.pending().release_point = None;
                     });
                 }
             }
